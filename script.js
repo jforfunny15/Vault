@@ -2,22 +2,24 @@ import {TYPES,CHUNK,uuid,b64,bytes,seal,open,encodeJSON,decodeJSON,makeManifest,
 const $=id=>document.getElementById(id), ROOT='obsidian-v2/', ID='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 const OBJECT=new RegExp('^'+ROOT+'(?:index/'+ID+'/vault\\.json|data/'+ID+'/(?:items/'+ID+'\\.enc|parts/'+ID+'/[0-9]+\\.enc))$');
 const index=id=>ROOT+'index/'+id+'/vault.json', base=id=>ROOT+'data/'+id+'/', item=(c,i)=>base(c)+'items/'+i+'.enc', part=(c,i,n)=>base(c)+'parts/'+i+'/'+n+'.enc';
-let token='',endpoint='',epoch=0,controller=new AbortController(),busy=false,cursor=null,ids=[],selected=new Set(),sessions=new Map(),urls=new Set(),timer;
+const endpoint='https://obsidian-vault.jforfunny15.workers.dev';
+let token='',expiresAt=0,sessionTimer,epoch=0,controller=new AbortController(),busy=false,cursor=null,ids=[],selected=new Set(),sessions=new Map(),urls=new Set(),timer;
 const status=s=>$('status').textContent=s;
 const node=(tag,text,cls)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n};
 const button=(label,fn,cls='secondary')=>{const b=node('button',label,cls);b.type='button';b.onclick=fn;return b};
 const input=(type,placeholder='')=>{const x=node('input');x.type=type;x.placeholder=placeholder;x.autocomplete='off';return x};
 const size=n=>n>=1e9?(n/1e9).toFixed(2)+' GB':n>=1e6?(n/1e6).toFixed(2)+' MB':n>=1e3?(n/1e3).toFixed(1)+' KB':n+' B';
-function activity(){clearTimeout(timer);timer=setTimeout(lock,120000)}
+function activity(){clearTimeout(timer);if(token)timer=setTimeout(lock,120000)}
 for(const e of ['pointerdown','keydown'])document.addEventListener(e,activity);
 function guard(g){if(g!==epoch||controller.signal.aborted)throw Error('Vault locked.')}
 function revoke(){for(const u of urls)URL.revokeObjectURL(u);urls.clear()}
-function lock(){epoch++;controller.abort();controller=new AbortController();token='';sessions.clear();selected.clear();ids=[];cursor=null;revoke();$('gallery').replaceChildren();$('legacyList').replaceChildren();$('legacy').value='';$('restore').value='';$('files').value='';$('keys').replaceChildren();$('token').value='';$('connection').textContent='Disconnected';$('storage').textContent='';$('more').hidden=true;status('Vault locked. Reconnect to continue.');$('progress').hidden=true}
+function lock(message='Vault locked. Enter your master password.') {if(typeof message!=='string')message='Vault locked. Enter your master password.';clearTimeout(timer);clearTimeout(sessionTimer);expiresAt=0;$('loginPanel').hidden=false;$('workspace').hidden=true;$('lock').hidden=true;epoch++;controller.abort();controller=new AbortController();token='';sessions.clear();selected.clear();ids=[];cursor=null;revoke();$('gallery').replaceChildren();$('legacyList').replaceChildren();$('legacy').value='';$('restore').value='';$('files').value='';$('keys').replaceChildren();$('token').value='';$('connection').textContent='Disconnected';$('storage').textContent='';$('more').hidden=true;status(message);$('progress').hidden=true}
 $('lock').onclick=lock;
 function progress(value){$('progress').hidden=false;$('progress').value=value;activity()}
 async function task(fn){if(busy)return status('Please wait for the current operation.');busy=true;const g=epoch;try{await fn(g)}catch(e){if(g===epoch)status(e.name==='OperationError'?'Incorrect encryption key or damaged encrypted data.':e.message)}finally{busy=false;$('progress').hidden=true}}
 async function api(route,method='GET',query={},body,g=epoch,retry=false){
- guard(g);if(!token)throw Error('Connect storage first.');
+ guard(g);if(!token)throw Error('Unlock Vault first.');
+ if(Date.now()>=expiresAt*1000){lock('Session expired. Unlock Vault again.');throw Error('Session expired.')}
  const url=new URL(endpoint+route);for(const [k,v] of Object.entries(query))if(v!==null&&v!==undefined)url.searchParams.set(k,v);
  for(let attempt=0;;attempt++){
   guard(g);let r;
@@ -25,6 +27,7 @@ async function api(route,method='GET',query={},body,g=epoch,retry=false){
   catch(e){if(retry&&attempt<2&&g===epoch){await new Promise(r=>setTimeout(r,500*(attempt+1)));continue}throw e}
   guard(g);activity();
   if(r.ok)return r;
+  if(r.status===401){lock('Session expired or invalid. Unlock Vault again.');throw Error('Session expired.')}
   if(retry&&attempt<2&&(r.status===429||r.status>=500)){await new Promise(r=>setTimeout(r,600*(attempt+1)));continue}
   let message='Request failed ('+r.status+')';try{message=(await r.json()).error||message}catch{};const e=Error(message);e.http=r.status;throw e;
  }
@@ -35,10 +38,20 @@ const hide=(name,g)=>api('/object','DELETE',{name},undefined,g);
 const list=async(prefix,cursor,g)=>await (await api('/list','GET',{prefix,cursor},undefined,g,true)).json();
 async function* all(prefix,g){let c=null;do{const page=await list(prefix,c,g);for(const f of page.files){guard(g);yield f}c=page.cursor}while(c)}
 $('connect').onclick=()=>task(async g=>{
- const url=new URL($('endpoint').value.trim());if(url.protocol!=='https:'||!url.hostname.endsWith('.workers.dev')||url.pathname!=='/'||url.port||url.search||url.hash||url.username||url.password)throw Error('Enter the HTTPS workers.dev base URL.');
- const access=$('token').value;$('token').value='';if(access.length<32)throw Error('Enter your vault access token (at least 32 characters).');
- sessions.clear();selected.clear();ids=[];cursor=null;revoke();$('gallery').replaceChildren();$('more').hidden=true;$('storage').textContent='';endpoint=url.origin;token=access;try{await api('/health','GET',{},undefined,g);guard(g);$('connection').textContent='Connected to private B2 storage';await refresh(g);status('Connected. Unlock collections with their encryption keys.')}catch(e){if(g===epoch){token='';$('connection').textContent='Disconnected'}throw e}
+ const password=$('token').value;$('token').value='';
+ if(!password)throw Error('Enter your master password.');
+ $('connect').disabled=true;status('Unlocking…');
+ try{
+  const r=await fetch(endpoint+'/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password}),cache:'no-store',signal:controller.signal,redirect:'error'});
+  guard(g);const v=await r.json();if(!r.ok)throw Error(v.error||'Login failed ('+r.status+').');
+  if(typeof v.token!=='string'||!Number.isSafeInteger(v.expiresAt)||v.expiresAt*1000<=Date.now())throw Error('Invalid session response.');
+  token=v.token;expiresAt=v.expiresAt;activity();clearTimeout(sessionTimer);sessionTimer=setTimeout(()=>lock('Session expired. Unlock Vault again.'),Math.max(0,expiresAt*1000-Date.now()));
+  await api('/health','GET',{},undefined,g);await refresh(g);guard(g);
+  $('loginPanel').hidden=true;$('workspace').hidden=false;$('lock').hidden=false;$('connection').textContent='Connected to private B2 storage';status('Connected. Unlock collections with their encryption keys.');
+ }catch(e){if(g===epoch){token='';expiresAt=0;clearTimeout(timer);clearTimeout(sessionTimer);$('connection').textContent='Disconnected';$('loginPanel').hidden=false;$('workspace').hidden=true;$('lock').hidden=true;throw e}}
+ finally{$('connect').disabled=false}
 });
+$('token').addEventListener('keydown',e=>{if(e.key==='Enter'){$('connect').click();e.preventDefault()}});
 async function refresh(g){sessions.clear();revoke();selected.clear();ids=[];$('gallery').replaceChildren();cursor=null;await nextPage(g)}
 async function nextPage(g){const page=await list(ROOT+'index/',cursor,g);guard(g);for(const f of page.files){const id=f.name.split('/')[2];if(!ids.includes(id)){ids.push(id);renderTile(id)}}cursor=page.cursor;$('more').hidden=!cursor;if(!ids.length)$('gallery').append(node('p','No encrypted collections yet.','muted'))}
 $('more').onclick=()=>task(nextPage);$('refresh').onclick=()=>task(async g=>{await refresh(g);status('Gallery refreshed. Collections locked.')});
