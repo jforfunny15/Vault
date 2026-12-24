@@ -7,7 +7,10 @@ export async function directoryKey(password,endpoint){
  return derive(password,salt);
 }
 function aad(path,manifest){return DOMAIN+path+'\n'+manifest.salt+'\n'+manifest.data}
-function valid(m){return m&&typeof m.name==='string'&&m.name.length>0&&['group','single'].includes(m.kind)}
+function valid(m){return m&&typeof m.name==='string'&&m.name.length>0&&(['group','single'].includes(m.kind)||(m.kind==='unknown'&&m.manual===true))}
+// A user-chosen directory name is authoritative for display, even after the image key unlocks the original metadata.
+export function resolveDirectoryLabel(existing,unlocked){return existing?.manual===true?{name:existing.name,kind:unlocked.kind,manual:true}:{name:unlocked.name,kind:unlocked.kind}}
+
 export async function directoryRead(key,path,raw){
  const m=decodeJSON(raw);
  if(m.version!==2||!m.directory||m.directory.version!==1||typeof m.directory.data!=='string')return null;
@@ -16,6 +19,6 @@ export async function directoryRead(key,path,raw){
 export async function directoryWrite(key,path,raw,meta){
  const m=decodeJSON(raw);
  if(!key||m.version!==2||typeof m.salt!=='string'||typeof m.data!=='string'||!valid(meta))throw Error('Invalid collection directory metadata.');
- const data=await seal(key,aad(path,m),encodeJSON({kind:meta.kind,name:meta.name}));
+ const data=await seal(key,aad(path,m),encodeJSON({kind:meta.kind,name:meta.name,...(meta.manual===true?{manual:true}:{})}));
  return encodeJSON({...m,directory:{version:1,data:b64(data)}});
 }

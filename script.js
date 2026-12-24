@@ -1,5 +1,5 @@
 import {TYPES,CHUNK,uuid,b64,bytes,seal,open,encodeJSON,decodeJSON,makeManifest,readManifest,renameManifest,readLegacy} from './crypto.js';
-import {directoryKey,directoryRead,directoryWrite} from './directory.js';
+import {directoryKey,directoryRead,directoryWrite,resolveDirectoryLabel} from './directory.js?v=2.3';
 const $=id=>document.getElementById(id), ROOT='obsidian-v2/', ID='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 const OBJECT=new RegExp('^'+ROOT+'(?:index/'+ID+'/vault\\.json|data/'+ID+'/(?:items/'+ID+'\\.enc|parts/'+ID+'/[0-9]+\\.enc))$');
 const index=id=>ROOT+'index/'+id+'/vault.json', base=id=>ROOT+'data/'+id+'/', item=(c,i)=>base(c)+'items/'+i+'.enc', part=(c,i,n)=>base(c)+'parts/'+i+'/'+n+'.enc';
@@ -58,11 +58,11 @@ function updateTile(cid){
  const t=tiles.get(cid);if(!t)return;
  const meta=labels.get(cid), unlocked=sessions.has(cid);
  t.title.textContent=meta?.name||'Unnamed collection '+cid.slice(0,8);
- t.state.textContent=(meta?(meta.kind==='group'?'Group':'Image'):'Name not registered')+' · '+(unlocked?'Unlocked':'Locked')+' · '+cid.slice(0,8);
+ t.state.textContent=(meta?(meta.kind==='group'?'Group':meta.kind==='single'?'Image':'Collection'):'Name not registered')+' · '+(unlocked?'Unlocked':'Locked')+' · '+cid.slice(0,8);
  t.pick.setAttribute('aria-label','Select '+t.title.textContent);
- t.unlock.hidden=unlocked;t.pass.hidden=unlocked;t.relock.hidden=!unlocked;
+ t.unlock.hidden=unlocked;t.pass.hidden=unlocked;t.relock.hidden=!unlocked;t.rename.textContent=meta?'Rename display name':'Name collection';
 }
-function setLabel(cid,meta,filter=true){labels.set(cid,{name:meta.name,kind:meta.kind});updateTile(cid);if(filter)filterCollections()}
+function setLabel(cid,meta,filter=true){labels.set(cid,{name:meta.name,kind:meta.kind,...(meta.manual===true?{manual:true}:{})});updateTile(cid);if(filter)filterCollections()}
 function filterCollections(){
  const query=$('search').value.trim().toLocaleLowerCase();let count=0;
  for(const [cid,t] of tiles){const name=labels.get(cid)?.name||'';const visible=!query||name.toLocaleLowerCase().includes(query)||cid.includes(query);t.tile.hidden=!visible;if(visible)count++;else{selected.delete(cid);t.pick.checked=false}}
@@ -114,19 +114,28 @@ function renderTile(cid){
  pick.className='entry-select';pick.onchange=()=>pick.checked?selected.add(cid):selected.delete(cid);
  const unlock=button('Unlock',()=>task(async g=>{
   const p=pass.value;pass.value='';const path=index(cid),raw=await get(path,g),s=await readManifest(path,p,raw);guard(g);
-  sessions.set(cid,s);setLabel(cid,s.meta);let notice='';
-  // Legacy or password-rotated directory entries are registered only after proving the image/group key.
   const current=await directoryRead(catalogKey,path,raw);guard(g);
-  if(!current||current.name!==s.meta.name||current.kind!==s.meta.kind){
-   try{const updated=await directoryWrite(catalogKey,path,raw,s.meta);await put(path,updated,g);notice=' Name registered securely.'}
+  const label=resolveDirectoryLabel(current,s.meta);sessions.set(cid,s);setLabel(cid,label);let notice='';
+  // Keep a master-selected display name, registering the true collection type after unlock.
+  if(!current||current.name!==label.name||current.kind!==label.kind||Boolean(current.manual)!==Boolean(label.manual)){
+   try{const updated=await directoryWrite(catalogKey,path,raw,label);await put(path,updated,g);notice=' Name registered securely.'}
    catch(e){guard(g);notice=' Name could not be saved. Lock this collection and unlock it again to retry.'}
   }
   await renderItems(cid,tile,out,title,s,g);status('Collection unlocked.'+notice);
  }));
  const relock=button('Lock',()=>{if(busy)return status('Wait or lock all to cancel.');sessions.delete(cid);for(const img of out.querySelectorAll('img')){URL.revokeObjectURL(img.src);urls.delete(img.src)}out.replaceChildren();updateTile(cid);pass.value=''});
+ const rename=button('Name collection',()=>task(async g=>{
+  const path=index(cid),raw=await get(path,g),current=await directoryRead(catalogKey,path,raw);guard(g);
+  const name=prompt(current?'Rename collection display name':'Name this collection',current?.name||labels.get(cid)?.name||'')?.trim();
+  if(!name)return;
+  if(name.length>512)throw Error('Use a collection display name of 512 characters or fewer.');
+  const meta={name,kind:sessions.get(cid)?.meta.kind||current?.kind||'unknown',manual:true};
+  await put(path,await directoryWrite(catalogKey,path,raw,meta),g);guard(g);
+  setLabel(cid,meta);status('Collection display name saved. Image encryption and filenames are unchanged.');
+ }));
  pass.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();unlock.click()}});
- tile.append(pick,title,state,pass,unlock,relock,button('Delete',()=>task(g=>deleteCollections([cid],g)),'danger'),out);$('gallery').append(tile);
- tiles.set(cid,{tile,pick,title,state,pass,unlock,relock});updateTile(cid);
+ tile.append(pick,title,state,rename,pass,unlock,relock,button('Delete',()=>task(g=>deleteCollections([cid],g)),'danger'),out);$('gallery').append(tile);
+ tiles.set(cid,{tile,pick,title,state,pass,unlock,relock,rename});updateTile(cid);
 }
 async function renameCollection(cid,s,name,g){
  const path=index(cid),raw=await renameManifest(path,s,name);
@@ -137,7 +146,7 @@ async function readItem(cid,iid,key,g){const p=item(cid,iid),m=decodeJSON(await 
 async function renderItems(cid,tile,out,title,s,g){
  for(const img of out.querySelectorAll('img')){URL.revokeObjectURL(img.src);urls.delete(img.src)}out.replaceChildren();const items=node('div');out.append(node('small',s.meta.kind==='group'?'Group':'Individual image'));
  if(s.meta.kind==='group'){
-  out.append(button('Rename group',()=>task(async g=>{const name=prompt('New group name',s.meta.name)?.trim();if(!name)return;await renameCollection(cid,s,name,g);status('Group renamed.')})));
+  out.append(button('Rename group',()=>task(async g=>{const name=prompt('New group name',labels.get(cid)?.name||s.meta.name)?.trim();if(!name)return;await renameCollection(cid,s,name,g);status('Group renamed.')})));
   const add=input('file');add.multiple=true;add.accept=[...TYPES].join(',');out.append(node('p','Add images to this group'),add,button('Add images',()=>task(async g=>{const files=[...add.files];if(!files.length)throw Error('Choose images.');const total=files.reduce((a,f)=>a+f.size,0);let n=0;for(const f of files){await uploadImage(cid,s.key,f,f.name,g,x=>progress((n+x)/total));n+=f.size}await renderItems(cid,tile,out,title,s,g);status('Images added.')})));
  }
  out.append(items);
@@ -171,7 +180,7 @@ $('clearSelection').onclick=()=>{selected.clear();document.querySelectorAll('.en
 $('deleteSelected').onclick=()=>task(g=>deleteCollections([...selected],g));
 $('legacy').onchange=()=>task(async g=>{
  const file=$('legacy').files[0];if(!file)return;const legacy=JSON.parse(await file.text());guard(g);if(legacy.version!==1||!Array.isArray(legacy.entries))throw Error('Choose a valid V1 vault.json.');
- const list=$('legacyList');list.replaceChildren();for(const e of legacy.entries){const row=node('div',undefined,'legacy-row'),name=input('text','New collection name (optional)'),pass=input('password','Existing encryption key');row.append(node('strong',(e.group?'Group ':'Image ')+String(e.id).slice(0,8)),name,pass,button('Migrate entry',()=>task(async gen=>{
+ const list=$('legacyList');list.replaceChildren();for(const e of legacy.entries){const row=node('div',undefined,'legacy-row'),name=input('text','Enter collection name (optional)'),pass=input('password','Existing encryption key');row.append(node('strong',(e.group?'Group ':'Image ')+String(e.id).slice(0,8)),node('label','Name this collection'),name,node('label','Original encryption key'),pass,button('Migrate entry',()=>task(async gen=>{
  const p=pass.value;pass.value='';const files=await readLegacy(e,p);guard(gen);if(!files.length)throw Error('Empty legacy entry.');
  const label=name.value.trim()||(e.group?'Imported group':files[0].name),total=files.reduce((a,f)=>a+f.size,0);await createCollection(files.map(f=>({file:f,name:f.name})),label,p,e.group?'group':'single',gen,x=>progress(x/total));row.replaceChildren(node('p','Migrated successfully.'));await refresh(gen);status('Legacy entry migrated. Original file unchanged.');
  })));list.append(row)}status('Loaded '+legacy.entries.length+' legacy entries. Enter each existing key to migrate.');
