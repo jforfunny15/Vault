@@ -1,27 +1,132 @@
-'use strict';
-const $=id=>document.getElementById(id), enc=new TextEncoder(), dec=new TextDecoder();
-const types=new Set(['image/png','image/jpeg','image/webp','image/gif','image/avif']);
-const b64=a=>{let s='';for(let i=0;i<a.length;i+=8192)s+=String.fromCharCode(...a.subarray(i,i+8192));return btoa(s)};
-const bytes=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
-let vault={version:1,entries:[]}, urls=[], epoch=0, busy=false;
-const encryptedToken={version:1,algorithm:'AES-256-GCM',kdf:'PBKDF2-SHA256',iterations:600000,salt:'u6E9rbUZqvIWDwxQ9z0HCw==',iv:'2YtZeDNuZKQH8hxd',ciphertext:'X1C2u/qmbAhiAl+BvEnZLCsA+aQ+gTFXMdsVWOR+V8V1ufUCE8Maq74mgHQR/oiAeTMzB7qE89VF/toetTRq5E/HlJFE4oCqBz4Qdz7UoaZB8LTeXOpjga1yWcBOV31mKFkuxxlbZIEbgYVp2A=='};
-let sessionToken='', selected=new Set();
-async function connect(){if(busy)return;const generation=epoch,p=$('token').value;$('token').value='';sessionToken='';$('connection').textContent='Locked';busy=true;try{if(p.length!==10)throw Error('Enter your 10-character password');const key=await derive(p,bytes(encryptedToken.salt));let token;try{token=dec.decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:bytes(encryptedToken.iv)},key,bytes(encryptedToken.ciphertext)))}catch{throw Error('Incorrect GitHub password or damaged token data')};const {v}=await remote(token);if(generation!==epoch)return;sessionToken=token;vault=v;clearImages();render();$('connection').textContent='Unlocked';status('GitHub connected.')}catch(e){status(e.message)}finally{busy=false}}
-function clearImages(){epoch++;for(const u of urls)URL.revokeObjectURL(u);urls=[];selected.clear()}
+import {TYPES,CHUNK,uuid,b64,bytes,seal,open,encodeJSON,decodeJSON,makeManifest,readManifest,renameManifest,readLegacy} from './crypto.js';
+const $=id=>document.getElementById(id), ROOT='obsidian-v2/', ID='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+const OBJECT=new RegExp('^'+ROOT+'(?:index/'+ID+'/vault\\.json|data/'+ID+'/(?:items/'+ID+'\\.enc|parts/'+ID+'/[0-9]+\\.enc))$');
+const index=id=>ROOT+'index/'+id+'/vault.json', base=id=>ROOT+'data/'+id+'/', item=(c,i)=>base(c)+'items/'+i+'.enc', part=(c,i,n)=>base(c)+'parts/'+i+'/'+n+'.enc';
+let token='',endpoint='',epoch=0,controller=new AbortController(),busy=false,cursor=null,ids=[],selected=new Set(),sessions=new Map(),urls=new Set(),timer;
 const status=s=>$('status').textContent=s;
-function validate(v){if(v.version!==1||!Array.isArray(v.entries)||v.entries.some(e=>typeof e.id!=='string'||typeof e.salt!=='string'||typeof e.iv!=='string'||typeof e.data!=='string'))throw Error('Invalid vault format');return v}
-async function derive(pass,salt){const base=await crypto.subtle.importKey('raw',enc.encode(pass),'PBKDF2',false,['deriveKey']);return crypto.subtle.deriveKey({name:'PBKDF2',salt,iterations:600000,hash:'SHA-256'},base,{name:'AES-GCM',length:256},false,['encrypt','decrypt'])}
-function lock(){clearImages();sessionToken='';$('connection').textContent='Locked';render();$('token').value='';document.querySelectorAll('#keys input').forEach(x=>x.value='')}
-function render(){const g=$('gallery');g.replaceChildren();for(const e of vault.entries){const tile=document.createElement('div');tile.className='tile';const title=document.createElement('p');title.textContent='🔒 '+(e.group?'Group':'Image')+' '+e.id.slice(0,8);const p=document.createElement('input');p.type='password';p.placeholder='Encryption key';p.autocomplete='off';const btn=document.createElement('button');btn.textContent='Unlock';const out=document.createElement('div');btn.onclick=async()=>{const generation=epoch,pass=p.value;p.value='';btn.disabled=true;try{const key=await derive(pass,bytes(e.salt));const raw=await crypto.subtle.decrypt({name:'AES-GCM',iv:bytes(e.iv),additionalData:enc.encode(e.id)},key,bytes(e.data));const images=JSON.parse(dec.decode(raw));if(generation!==epoch)return;out.replaceChildren();for(const f of images){if(!types.has(f.type))throw Error('Unsupported image');const u=URL.createObjectURL(new Blob([bytes(f.data)],{type:f.type}));urls.push(u);const img=document.createElement('img');img.src=u;img.alt=f.name;const a=document.createElement('a');a.href=u;a.download=f.name;a.textContent='Download '+f.name;out.append(img,a);if(e.group){const remove=document.createElement('button');remove.className='danger';remove.textContent='Delete this image';const index=images.indexOf(f);remove.onclick=()=>removeGroupImage(e,images,index,key,generation);out.append(remove)}}status('Unlocked. Lock all when finished.')}catch{status('Incorrect key or damaged encrypted data.')}finally{btn.disabled=false}};const pick=document.createElement('input');pick.type='checkbox';pick.className='entry-select';pick.checked=selected.has(e.id);pick.setAttribute('aria-label','Select '+title.textContent);pick.onchange=()=>{if(pick.checked)selected.add(e.id);else selected.delete(e.id)};const del=document.createElement('button');del.className='danger';del.textContent=e.group?'Delete group':'Delete image';del.onclick=()=>removeEntries([e.id]);tile.append(pick,title,p,btn,del,out);g.append(tile)}}
-function fields(){const files=[...$('files').files];$('keys').replaceChildren();const labels=$('mode').value==='group'&&files.length?['Group key']:files.map(f=>f.name);for(const name of labels){const l=document.createElement('label');l.textContent=name;const p=document.createElement('input');p.type='password';p.autocomplete='off';p.placeholder='At least 20 characters';l.append(p);$('keys').append(l)}}
-$('files').onchange=fields;$('mode').onchange=fields;$('lock').onclick=lock;
-function endpoint(){const repo=$('repo').value.trim();if(!/^[\w.-]+\/[\w.-]+$/.test(repo))throw Error('Enter owner/repository');return 'https://api.github.com/repos/'+repo+'/contents/vault.json'}
-async function remote(token){const r=await fetch(endpoint()+'?ref='+encodeURIComponent($('branch').value),{headers:{Authorization:'Bearer '+token,Accept:'application/vnd.github+json'},cache:'no-store'});if(!r.ok)throw Error('GitHub read failed: '+r.status);const meta=await r.json();let raw;if(meta.content)raw=dec.decode(bytes(meta.content.replace(/\s/g,'')));else{const rr=await fetch(endpoint()+'?ref='+encodeURIComponent($('branch').value),{headers:{Authorization:'Bearer '+token,Accept:'application/vnd.github.raw+json'},cache:'no-store'});if(!rr.ok)throw Error('GitHub raw read failed');raw=await rr.text()}return {sha:meta.sha,v:validate(JSON.parse(raw))}}
-async function load(){const r=await fetch('vault.json',{cache:'no-store'});if(!r.ok)throw Error('Cannot load vault.json');vault=validate(await r.json());lock();status('Loaded '+vault.entries.length+' encrypted entries from hosted JSON.')} 
-async function makeEntries(){const files=[...$('files').files],passes=[...document.querySelectorAll('#keys input')].map(x=>x.value),group=$('mode').value==='group';if(!files.length||passes.some(p=>p.length<20)||passes.length!==(group?1:files.length))throw Error('Select images and enter keys of at least 20 characters.');if(files.some(f=>!types.has(f.type)))throw Error('Unsupported image type');if(files.reduce((n,f)=>n+f.size,0)>5*1024*1024)throw Error('Maximum 5 MiB per upload in this prototype');const result=[];for(const [i,batch] of (group?[files]:files.map(f=>[f])).entries()){const payload=[];for(const f of batch)payload.push({name:f.name,type:f.type,data:b64(new Uint8Array(await f.arrayBuffer()))});const salt=crypto.getRandomValues(new Uint8Array(16)),iv=crypto.getRandomValues(new Uint8Array(12)),id=crypto.randomUUID(),key=await derive(passes[i],salt);const data=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:enc.encode(id)},key,enc.encode(JSON.stringify(payload)));result.push({id,group,salt:b64(salt),iv:b64(iv),data:b64(new Uint8Array(data))})}return result}
-async function save(online){if(busy)return;busy=true;$('save').disabled=$('export').disabled=$('refresh').disabled=true;try{const token=sessionToken;if(online&&!token)throw Error('Unlock GitHub first');const generation=epoch;status('Encrypting…');const entries=await makeEntries();let next;if(online){const {sha,v}=await remote(token);if(generation!==epoch)throw Error('Vault locked; retry');next={version:1,entries:[...v.entries,...entries]};const raw=enc.encode(JSON.stringify(next));if(raw.length>20*1024*1024)throw Error('Prototype vault limit: 20 MiB JSON');const r=await fetch(endpoint(),{method:'PUT',headers:{Authorization:'Bearer '+token,Accept:'application/vnd.github+json','Content-Type':'application/json'},body:JSON.stringify({message:'Update encrypted vault',branch:$('branch').value,sha,content:b64(raw)})});if(!r.ok)throw Error('GitHub save failed: '+r.status+' (reload and retry if conflict)');status('Saved to GitHub. Pages may take a few minutes to update.')}else{next={version:1,entries:[...vault.entries,...entries]};const u=URL.createObjectURL(new Blob([JSON.stringify(next)],{type:'application/json'}));const a=document.createElement('a');a.href=u;a.download='vault.json';a.click();setTimeout(()=>URL.revokeObjectURL(u),1000);status('Downloaded JSON. Replace vault.json in your repository manually.')}vault=next;clearImages();render();$('files').value='';fields()}catch(e){status(e.message)}finally{busy=false;$('save').disabled=$('export').disabled=$('refresh').disabled=false}}
-async function writeVault(token,sha,next,message,generation){if(generation!==epoch)throw Error('Vault locked; retry');const raw=enc.encode(JSON.stringify(next));if(raw.length>20*1024*1024)throw Error('Vault exceeds 20 MiB');const r=await fetch(endpoint(),{method:'PUT',headers:{Authorization:'Bearer '+token,Accept:'application/vnd.github+json','Content-Type':'application/json'},body:JSON.stringify({message,branch:$('branch').value,sha,content:b64(raw)})});if(!r.ok)throw Error('GitHub update failed: '+r.status+'; refresh and retry');vault=next;clearImages();render();status('Deletion saved to GitHub. Older commits may retain encrypted data.')}
-async function removeEntries(ids){if(busy)return;if(!sessionToken)return status('Unlock GitHub first');if(!ids.length)return status('Select entries first');if(!confirm('Delete '+ids.length+' encrypted entries, including all images in selected groups?'))return;busy=true;const token=sessionToken,generation=epoch;try{const {sha,v}=await remote(token);await writeVault(token,sha,{version:1,entries:v.entries.filter(e=>!ids.includes(e.id))},'Delete encrypted vault entries',generation)}catch(e){status(e.message)}finally{busy=false}}
-async function removeGroupImage(entry,images,index,key,generation){if(busy||generation!==epoch)return;if(!sessionToken)return status('Unlock GitHub first');if(!confirm('Delete this image from the encrypted group?'))return;busy=true;const token=sessionToken;try{const {sha,v}=await remote(token);const current=v.entries.find(e=>e.id===entry.id);if(!current||current.data!==entry.data||current.iv!==entry.iv||current.salt!==entry.salt)throw Error('Group changed; refresh and unlock again');const remaining=images.filter((_,i)=>i!==index);let entries;if(!remaining.length){entries=v.entries.filter(e=>e.id!==entry.id)}else{const iv=crypto.getRandomValues(new Uint8Array(12));const data=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:enc.encode(entry.id)},key,enc.encode(JSON.stringify(remaining)));entries=v.entries.map(e=>e.id===entry.id?{...e,iv:b64(iv),data:b64(new Uint8Array(data))}:e)}await writeVault(token,sha,{version:1,entries},'Delete image from encrypted group',generation)}catch(e){status(e.message)}finally{busy=false}}
-$('connect').onclick=connect;$('selectAll').onclick=()=>{selected=new Set(vault.entries.map(e=>e.id));document.querySelectorAll('.entry-select').forEach(e=>e.checked=true)};$('clearSelection').onclick=()=>{selected.clear();document.querySelectorAll('.entry-select').forEach(e=>e.checked=false)};$('deleteSelected').onclick=()=>removeEntries([...selected]);
-$('save').onclick=()=>save(true);$('export').onclick=()=>save(false);$('refresh').onclick=async()=>{if(busy)return;if(!sessionToken)return load().catch(e=>status(e.message));busy=true;const generation=epoch;try{const {v}=await remote(sessionToken);if(generation===epoch){vault=v;clearImages();render();status('Loaded latest GitHub vault.')}}catch(e){status(e.message)}finally{busy=false}};let timer;function activity(){clearTimeout(timer);timer=setTimeout(lock,120000)}for(const event of ['pointerdown','keydown'])document.addEventListener(event,activity);activity();load().catch(e=>status(e.message));
+const node=(tag,text,cls)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n};
+const button=(label,fn,cls='secondary')=>{const b=node('button',label,cls);b.type='button';b.onclick=fn;return b};
+const input=(type,placeholder='')=>{const x=node('input');x.type=type;x.placeholder=placeholder;x.autocomplete='off';return x};
+const size=n=>n>=1e9?(n/1e9).toFixed(2)+' GB':n>=1e6?(n/1e6).toFixed(2)+' MB':n>=1e3?(n/1e3).toFixed(1)+' KB':n+' B';
+function activity(){clearTimeout(timer);timer=setTimeout(lock,120000)}
+for(const e of ['pointerdown','keydown'])document.addEventListener(e,activity);
+function guard(g){if(g!==epoch||controller.signal.aborted)throw Error('Vault locked.')}
+function revoke(){for(const u of urls)URL.revokeObjectURL(u);urls.clear()}
+function lock(){epoch++;controller.abort();controller=new AbortController();token='';sessions.clear();selected.clear();ids=[];cursor=null;revoke();$('gallery').replaceChildren();$('legacyList').replaceChildren();$('legacy').value='';$('restore').value='';$('files').value='';$('keys').replaceChildren();$('token').value='';$('connection').textContent='Disconnected';$('storage').textContent='';$('more').hidden=true;status('Vault locked. Reconnect to continue.');$('progress').hidden=true}
+$('lock').onclick=lock;
+function progress(value){$('progress').hidden=false;$('progress').value=value;activity()}
+async function task(fn){if(busy)return status('Please wait for the current operation.');busy=true;const g=epoch;try{await fn(g)}catch(e){if(g===epoch)status(e.name==='OperationError'?'Incorrect encryption key or damaged encrypted data.':e.message)}finally{busy=false;$('progress').hidden=true}}
+async function api(route,method='GET',query={},body,g=epoch,retry=false){
+ guard(g);if(!token)throw Error('Connect storage first.');
+ const url=new URL(endpoint+route);for(const [k,v] of Object.entries(query))if(v!==null&&v!==undefined)url.searchParams.set(k,v);
+ for(let attempt=0;;attempt++){
+  guard(g);let r;
+  try{r=await fetch(url,{method,headers:{Authorization:'Bearer '+token,...(body?{'Content-Type':'application/octet-stream'}:{})},body,cache:'no-store',signal:controller.signal,redirect:'error'});}
+  catch(e){if(retry&&attempt<2&&g===epoch){await new Promise(r=>setTimeout(r,500*(attempt+1)));continue}throw e}
+  guard(g);activity();
+  if(r.ok)return r;
+  if(retry&&attempt<2&&(r.status===429||r.status>=500)){await new Promise(r=>setTimeout(r,600*(attempt+1)));continue}
+  let message='Request failed ('+r.status+')';try{message=(await r.json()).error||message}catch{};const e=Error(message);e.http=r.status;throw e;
+ }
+}
+const get=async(name,g)=>new Uint8Array(await (await api('/object','GET',{name},undefined,g,true)).arrayBuffer());
+const put=(name,raw,g)=>api('/object','PUT',{name},raw,g,true);
+const hide=(name,g)=>api('/object','DELETE',{name},undefined,g);
+const list=async(prefix,cursor,g)=>await (await api('/list','GET',{prefix,cursor},undefined,g,true)).json();
+async function* all(prefix,g){let c=null;do{const page=await list(prefix,c,g);for(const f of page.files){guard(g);yield f}c=page.cursor}while(c)}
+$('connect').onclick=()=>task(async g=>{
+ const url=new URL($('endpoint').value.trim());if(url.protocol!=='https:'||!url.hostname.endsWith('.workers.dev')||url.pathname!=='/'||url.port||url.search||url.hash||url.username||url.password)throw Error('Enter the HTTPS workers.dev base URL.');
+ const access=$('token').value;$('token').value='';if(access.length<32)throw Error('Enter your vault access token (at least 32 characters).');
+ sessions.clear();selected.clear();ids=[];cursor=null;revoke();$('gallery').replaceChildren();$('more').hidden=true;$('storage').textContent='';endpoint=url.origin;token=access;try{await api('/health','GET',{},undefined,g);guard(g);$('connection').textContent='Connected to private B2 storage';await refresh(g);status('Connected. Unlock collections with their encryption keys.')}catch(e){if(g===epoch){token='';$('connection').textContent='Disconnected'}throw e}
+});
+async function refresh(g){sessions.clear();revoke();selected.clear();ids=[];$('gallery').replaceChildren();cursor=null;await nextPage(g)}
+async function nextPage(g){const page=await list(ROOT+'index/',cursor,g);guard(g);for(const f of page.files){const id=f.name.split('/')[2];if(!ids.includes(id)){ids.push(id);renderTile(id)}}cursor=page.cursor;$('more').hidden=!cursor;if(!ids.length)$('gallery').append(node('p','No encrypted collections yet.','muted'))}
+$('more').onclick=()=>task(nextPage);$('refresh').onclick=()=>task(async g=>{await refresh(g);status('Gallery refreshed. Collections locked.')});
+$('usage').onclick=()=>task(async g=>{let total=0,count=0;for await(const f of all(ROOT,g)){total+=f.size;count++} $('storage').textContent=size(total)+' current encrypted data · '+count+' objects. Older versions and other bucket data are not included.'});
+function fields(){const files=[...$('files').files],group=$('mode').value==='group',w=$('keys');w.replaceChildren();if(!files.length)return;for(const f of group?[null]:files){const wrap=node('div',undefined,'file-field'),name=input('text',group?'Group name':'Image name'),pass=input('password','At least 20 characters');name.className='name';pass.className='pass';name.value=group?'':f.name;wrap.append(node('label',group?'Group name':'Image name'),name,node('label','Encryption key'),pass);w.append(wrap)}}
+$('files').onchange=$('mode').onchange=fields;
+async function uploadImage(cid,key,file,name,g,onProgress){
+ if(!TYPES.has(file.type)||!file.size)throw Error('Unsupported or empty image: '+file.name);
+ const iid=uuid(),count=Math.ceil(file.size/CHUNK);
+ for(let i=0;i<count;i++){guard(g);const p=part(cid,iid,i),raw=await file.slice(i*CHUNK,(i+1)*CHUNK).arrayBuffer();await put(p,await seal(key,p,raw),g);onProgress(Math.min(file.size,(i+1)*CHUNK))}
+ const p=item(cid,iid);await put(p,await seal(key,p,encodeJSON({name,type:file.type,size:file.size,count})),g);
+}
+async function createCollection(files,name,pass,kind,g,done){
+ const cid=uuid(),p=index(cid),m=await makeManifest(p,pass,kind,name);
+ guard(g);let n=0;for(const f of files){await uploadImage(cid,m.key,f.file,f.name,g,x=>done(n+x));n+=f.file.size}
+ // Publish only after all item metadata and chunks have been uploaded.
+ await put(p,m.raw,g);return cid;
+}
+$('save').onclick=()=>task(async g=>{
+ if(!token)throw Error('Connect storage first.');
+ const files=[...$('files').files],group=$('mode').value==='group',names=[...document.querySelectorAll('#keys .name')].map(x=>x.value.trim()),passes=[...document.querySelectorAll('#keys .pass')].map(x=>x.value);
+ if(!files.length||names.some(n=>!n)||passes.some(p=>p.length<20)||passes.length!==(group?1:files.length))throw Error('Choose images, names and keys of at least 20 characters.');
+ if(files.some(f=>!TYPES.has(f.type)||!f.size))throw Error('Unsupported or empty image.');
+ document.querySelectorAll('#keys .pass').forEach(x=>x.value='');
+ const total=files.reduce((a,f)=>a+f.size,0);let n=0;
+ if(group){status('Encrypting and uploading group…');await createCollection(files.map(f=>({file:f,name:f.name})),names[0],passes[0],'group',g,x=>progress(x/total))}
+ else for(let i=0;i<files.length;i++){status('Uploading '+(i+1)+' / '+files.length+'…');const f=files[i];await createCollection([{file:f,name:names[i]}],names[i],passes[i],'single',g,x=>progress((n+x)/total));n+=f.size}
+ guard(g);$('files').value='';fields();await refresh(g);status('Encrypted upload saved to Backblaze.');
+});
+function renderTile(cid){const tile=node('article',undefined,'tile'),pick=input('checkbox'),title=node('h3','Locked collection '+cid.slice(0,8)),pass=input('password','Encryption key'),out=node('div');pick.className='entry-select';pick.setAttribute('aria-label','Select collection '+cid.slice(0,8));pick.onchange=()=>pick.checked?selected.add(cid):selected.delete(cid);
+ const unlock=button('Unlock',()=>task(async g=>{const p=pass.value;pass.value='';const s=await readManifest(index(cid),p,await get(index(cid),g));guard(g);sessions.set(cid,s);title.textContent=s.meta.name;await renderItems(cid,tile,out,title,s,g);status('Collection unlocked.')}));
+ const relock=button('Lock',()=>{if(busy)return status('Wait or lock all to cancel.');sessions.delete(cid);for(const img of out.querySelectorAll('img')){URL.revokeObjectURL(img.src);urls.delete(img.src)}out.replaceChildren();title.textContent='Locked collection '+cid.slice(0,8);pass.value=''});
+ tile.append(pick,title,pass,unlock,relock,button('Delete',()=>task(g=>deleteCollections([cid],g)),'danger'),out);$('gallery').append(tile);
+}
+async function readItem(cid,iid,key,g){const p=item(cid,iid),m=decodeJSON(await open(key,p,await get(p,g)));if(!TYPES.has(m.type)||typeof m.name!=='string'||!Number.isSafeInteger(m.size)||m.size<=0||m.count!==Math.ceil(m.size/CHUNK))throw Error('Invalid image metadata.');return m}
+async function renderItems(cid,tile,out,title,s,g){
+ for(const img of out.querySelectorAll('img')){URL.revokeObjectURL(img.src);urls.delete(img.src)}out.replaceChildren();const items=node('div');out.append(node('small',s.meta.kind==='group'?'Group':'Individual image'));
+ if(s.meta.kind==='group'){
+  out.append(button('Rename group',()=>task(async g=>{const name=prompt('New group name',s.meta.name)?.trim();if(!name)return;await put(index(cid),await renameManifest(index(cid),s,name),g);s.meta.name=name;title.textContent=name;status('Group renamed.')})));
+  const add=input('file');add.multiple=true;add.accept=[...TYPES].join(',');out.append(node('p','Add images to this group'),add,button('Add images',()=>task(async g=>{const files=[...add.files];if(!files.length)throw Error('Choose images.');const total=files.reduce((a,f)=>a+f.size,0);let n=0;for(const f of files){await uploadImage(cid,s.key,f,f.name,g,x=>progress((n+x)/total));n+=f.size}await renderItems(cid,tile,out,title,s,g);status('Images added.')})));
+ }
+ out.append(items);
+ // Paginated within the group, with no fixed image count.
+ let next=null;const more=button('Load more images',()=>task(page));async function page(gen){const v=await list(base(cid)+'items/',next,gen);for(const f of v.files){const iid=f.name.split('/').pop().slice(0,-4);const row=node('div','Loading encrypted metadata…','item');items.append(row);try{const m=await readItem(cid,iid,s.key,gen);guard(gen);renderImage(cid,iid,s,m,row,title,gen)}catch(e){guard(gen);row.textContent='Unable to read image metadata.'}}next=v.cursor;more.hidden=!next}
+ out.append(more);await page(g);
+}
+function renderImage(cid,iid,s,m,row,title,g){
+ row.replaceChildren();const label=node('strong',m.name),preview=node('div');row.append(label,node('small',size(m.size)),button('View / download',()=>task(async gen=>{
+  const chunks=[];let n=0;status('Decrypting '+m.name+'…');
+  for(let i=0;i<m.count;i++){const p=part(cid,iid,i),raw=await open(s.key,p,await get(p,gen));guard(gen);n+=raw.length;chunks.push(raw);progress(n/m.size)}
+  guard(gen);if(n!==m.size)throw Error('Image length mismatch.');const previous=preview.querySelector('img');if(previous){URL.revokeObjectURL(previous.src);urls.delete(previous.src)}
+  const blob=new Blob(chunks,{type:m.type}),u=URL.createObjectURL(blob);urls.add(u);const img=node('img');img.src=u;img.alt=m.name;const a=node('a','Download '+m.name);a.href=u;a.download=m.name;preview.replaceChildren(img,a);status('Image decrypted locally.');
+ })),button('Rename image',()=>task(async gen=>{
+  const name=prompt('New image name',m.name)?.trim();if(!name)return;const p=item(cid,iid);await put(p,await seal(s.key,p,encodeJSON({...m,name})),gen);m.name=name;label.textContent=name;
+  if(s.meta.kind==='single'){await put(index(cid),await renameManifest(index(cid),s,name),gen);s.meta.name=name;title.textContent=name}const a=preview.querySelector('a');if(a){a.textContent='Download '+name;a.download=name}status('Image renamed.');
+ })),button('Delete image',()=>task(async gen=>{
+  if(s.meta.kind==='single')return deleteCollections([cid],gen);
+  if(!confirm('Delete this image from the group? Older B2 versions may remain.'))return;
+  await hide(item(cid,iid),gen);for await(const f of all(base(cid)+'parts/'+iid+'/',gen))await hide(f.name,gen);
+  const img=preview.querySelector('img');if(img){URL.revokeObjectURL(img.src);urls.delete(img.src)}row.remove();status('Image removed from group.');
+ }),'danger'),preview);
+}
+async function deleteCollections(target,g){
+ if(!target.length)throw Error('Select collections first.');if(!confirm('Delete '+target.length+' collection(s) and their images? Older B2 versions may remain.'))return;
+ for(const id of target){await hide(index(id),g);for await(const f of all(base(id),g))await hide(f.name,g)}
+ await refresh(g);status('Selected collections deleted.');
+}
+$('selectAll').onclick=()=>{selected=new Set(ids);document.querySelectorAll('.entry-select').forEach(x=>x.checked=true)};
+$('clearSelection').onclick=()=>{selected.clear();document.querySelectorAll('.entry-select').forEach(x=>x.checked=false)};
+$('deleteSelected').onclick=()=>task(g=>deleteCollections([...selected],g));
+$('legacy').onchange=()=>task(async g=>{
+ const file=$('legacy').files[0];if(!file)return;const legacy=JSON.parse(await file.text());guard(g);if(legacy.version!==1||!Array.isArray(legacy.entries))throw Error('Choose a valid V1 vault.json.');
+ const list=$('legacyList');list.replaceChildren();for(const e of legacy.entries){const row=node('div',undefined,'legacy-row'),name=input('text','New collection name (optional)'),pass=input('password','Existing encryption key');row.append(node('strong',(e.group?'Group ':'Image ')+String(e.id).slice(0,8)),name,pass,button('Migrate entry',()=>task(async gen=>{
+ const p=pass.value;pass.value='';const files=await readLegacy(e,p);guard(gen);if(!files.length)throw Error('Empty legacy entry.');
+ const label=name.value.trim()||(e.group?'Imported group':files[0].name),total=files.reduce((a,f)=>a+f.size,0);await createCollection(files.map(f=>({file:f,name:f.name})),label,p,e.group?'group':'single',gen,x=>progress(x/total));row.replaceChildren(node('p','Migrated successfully.'));await refresh(gen);status('Legacy entry migrated. Original file unchanged.');
+ })));list.append(row)}status('Loaded '+legacy.entries.length+' legacy entries. Enter each existing key to migrate.');
+});
+$('backup').onclick=()=>task(async g=>{
+ if(!token)throw Error('Connect storage first.');
+ let writer=null,parts=[];if('showSaveFilePicker'in window){try{const h=await window.showSaveFilePicker({suggestedName:'obsidian-v2-backup.ndjson',types:[{description:'Encrypted backup',accept:{'application/x-ndjson':['.ndjson']}}]});writer=await h.createWritable()}catch(e){if(e.name==='AbortError')return;throw e}}
+ const write=async obj=>{const line=JSON.stringify(obj)+'\n';if(writer)await writer.write(line);else parts.push(line)};
+ try{await write({format:'obsidian-v2-backup',version:2});let n=0;for await(const f of all(ROOT,g)){await write({name:f.name,data:b64(await get(f.name,g))});status('Backing up '+(++n)+' encrypted objects…')}guard(g);
+ if(writer)await writer.close();else{const u=URL.createObjectURL(new Blob(parts,{type:'application/x-ndjson'})),a=node('a');a.href=u;a.download='obsidian-v2-backup.ndjson';a.click();setTimeout(()=>URL.revokeObjectURL(u),30000)}status('Encrypted backup exported. Keep your encryption keys.');
+ }catch(e){if(writer)await writer.abort().catch(()=>{});throw e}
+});
+async function* lines(file){const reader=file.stream().pipeThrough(new TextDecoderStream()).getReader();let pending='';try{for(;;){const {value,done}=await reader.read();if(done)break;pending+=value;let i;while((i=pending.indexOf('\n'))>=0){yield pending.slice(0,i);pending=pending.slice(i+1)}}if(pending.trim())yield pending}finally{await reader.cancel().catch(()=>{})}}
+$('restore').onchange=()=>task(async g=>{
+ const file=$('restore').files[0];if(!file)return;if(!token)throw Error('Connect storage first.');if(!confirm('Restore this encrypted backup? Matching object IDs will be overwritten. Use an empty bucket for safest restoration.'))return;
+ let first=true,n=0;for await(const line of lines(file)){if(!line.trim())continue;const v=JSON.parse(line);if(first){first=false;if(v.format!=='obsidian-v2-backup'||v.version!==2)throw Error('Invalid backup format.');continue}if(!OBJECT.test(v.name)||typeof v.data!=='string')throw Error('Invalid backup object.');await put(v.name,bytes(v.data),g);status('Restoring encrypted object '+(++n)+'…')}if(first||!n)throw Error('Empty backup.');$('restore').value='';await refresh(g);status('Backup restored. Unlock with the original encryption keys.');
+});
+activity();
