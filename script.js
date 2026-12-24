@@ -1,8 +1,10 @@
 import {TYPES,CHUNK,uuid,b64,bytes,seal,open,encodeJSON,decodeJSON,makeManifest,readManifest,renameManifest,readLegacy} from './crypto.js';
+import {directoryKey,directoryRead,directoryWrite} from './directory.js';
 const $=id=>document.getElementById(id), ROOT='obsidian-v2/', ID='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 const OBJECT=new RegExp('^'+ROOT+'(?:index/'+ID+'/vault\\.json|data/'+ID+'/(?:items/'+ID+'\\.enc|parts/'+ID+'/[0-9]+\\.enc))$');
 const index=id=>ROOT+'index/'+id+'/vault.json', base=id=>ROOT+'data/'+id+'/', item=(c,i)=>base(c)+'items/'+i+'.enc', part=(c,i,n)=>base(c)+'parts/'+i+'/'+n+'.enc';
 const endpoint='https://obsidian-vault.jforfunny15.workers.dev';
+let catalogKey=null, labels=new Map(), tiles=new Map();
 let token='',expiresAt=0,sessionTimer,epoch=0,controller=new AbortController(),busy=false,cursor=null,ids=[],selected=new Set(),sessions=new Map(),urls=new Set(),timer;
 const status=s=>$('status').textContent=s;
 const node=(tag,text,cls)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n};
@@ -13,7 +15,7 @@ function activity(){clearTimeout(timer);if(token)timer=setTimeout(lock,120000)}
 for(const e of ['pointerdown','keydown'])document.addEventListener(e,activity);
 function guard(g){if(g!==epoch||controller.signal.aborted)throw Error('Vault locked.')}
 function revoke(){for(const u of urls)URL.revokeObjectURL(u);urls.clear()}
-function lock(message='Vault locked. Enter your master password.') {if(typeof message!=='string')message='Vault locked. Enter your master password.';clearTimeout(timer);clearTimeout(sessionTimer);expiresAt=0;$('loginPanel').hidden=false;$('workspace').hidden=true;$('lock').hidden=true;epoch++;controller.abort();controller=new AbortController();token='';sessions.clear();selected.clear();ids=[];cursor=null;revoke();$('gallery').replaceChildren();$('legacyList').replaceChildren();$('legacy').value='';$('restore').value='';$('files').value='';$('keys').replaceChildren();$('token').value='';$('connection').textContent='Disconnected';$('storage').textContent='';$('more').hidden=true;status(message);$('progress').hidden=true}
+function lock(message='Vault locked. Enter your master password.') {if(typeof message!=='string')message='Vault locked. Enter your master password.';clearTimeout(timer);clearTimeout(sessionTimer);expiresAt=0;$('loginPanel').hidden=false;$('workspace').hidden=true;$('lock').hidden=true;epoch++;controller.abort();controller=new AbortController();token='';catalogKey=null;labels.clear();tiles.clear();$('search').value='';$('searchInfo').textContent='';$('searchAll').hidden=true;sessions.clear();selected.clear();ids=[];cursor=null;revoke();$('gallery').replaceChildren();$('legacyList').replaceChildren();$('legacy').value='';$('restore').value='';$('files').value='';$('keys').replaceChildren();$('token').value='';$('connection').textContent='Disconnected';$('storage').textContent='';$('more').hidden=true;status(message);$('progress').hidden=true}
 $('lock').onclick=lock;
 function progress(value){$('progress').hidden=false;$('progress').value=value;activity()}
 async function task(fn){if(busy)return status('Please wait for the current operation.');busy=true;const g=epoch;try{await fn(g)}catch(e){if(g===epoch)status(e.name==='OperationError'?'Incorrect encryption key or damaged encrypted data.':e.message)}finally{busy=false;$('progress').hidden=true}}
@@ -46,15 +48,41 @@ $('connect').onclick=()=>task(async g=>{
   guard(g);const v=await r.json();if(!r.ok)throw Error(v.error||'Login failed ('+r.status+').');
   if(typeof v.token!=='string'||!Number.isSafeInteger(v.expiresAt)||v.expiresAt*1000<=Date.now())throw Error('Invalid session response.');
   token=v.token;expiresAt=v.expiresAt;activity();clearTimeout(sessionTimer);sessionTimer=setTimeout(()=>lock('Session expired. Unlock Vault again.'),Math.max(0,expiresAt*1000-Date.now()));
-  await api('/health','GET',{},undefined,g);await refresh(g);guard(g);
+  await api('/health','GET',{},undefined,g);const key=await directoryKey(password,endpoint);guard(g);catalogKey=key;await refresh(g);guard(g);
   $('loginPanel').hidden=true;$('workspace').hidden=false;$('lock').hidden=false;$('connection').textContent='Connected to private B2 storage';status('Connected. Unlock collections with their encryption keys.');
- }catch(e){if(g===epoch){token='';expiresAt=0;clearTimeout(timer);clearTimeout(sessionTimer);$('connection').textContent='Disconnected';$('loginPanel').hidden=false;$('workspace').hidden=true;$('lock').hidden=true;throw e}}
+ }catch(e){if(g===epoch){token='';catalogKey=null;labels.clear();tiles.clear();$('gallery').replaceChildren();expiresAt=0;clearTimeout(timer);clearTimeout(sessionTimer);$('connection').textContent='Disconnected';$('loginPanel').hidden=false;$('workspace').hidden=true;$('lock').hidden=true;throw e}}
  finally{$('connect').disabled=false}
 });
 $('token').addEventListener('keydown',e=>{if(e.key==='Enter'){$('connect').click();e.preventDefault()}});
-async function refresh(g){sessions.clear();revoke();selected.clear();ids=[];$('gallery').replaceChildren();cursor=null;await nextPage(g)}
-async function nextPage(g){const page=await list(ROOT+'index/',cursor,g);guard(g);for(const f of page.files){const id=f.name.split('/')[2];if(!ids.includes(id)){ids.push(id);renderTile(id)}}cursor=page.cursor;$('more').hidden=!cursor;if(!ids.length)$('gallery').append(node('p','No encrypted collections yet.','muted'))}
-$('more').onclick=()=>task(nextPage);$('refresh').onclick=()=>task(async g=>{await refresh(g);status('Gallery refreshed. Collections locked.')});
+function updateTile(cid){
+ const t=tiles.get(cid);if(!t)return;
+ const meta=labels.get(cid), unlocked=sessions.has(cid);
+ t.title.textContent=meta?.name||'Unnamed collection '+cid.slice(0,8);
+ t.state.textContent=(meta?(meta.kind==='group'?'Group':'Image'):'Name not registered')+' · '+(unlocked?'Unlocked':'Locked')+' · '+cid.slice(0,8);
+ t.pick.setAttribute('aria-label','Select '+t.title.textContent);
+ t.unlock.hidden=unlocked;t.pass.hidden=unlocked;t.relock.hidden=!unlocked;
+}
+function setLabel(cid,meta,filter=true){labels.set(cid,{name:meta.name,kind:meta.kind});updateTile(cid);if(filter)filterCollections()}
+function filterCollections(){
+ const query=$('search').value.trim().toLocaleLowerCase();let count=0;
+ for(const [cid,t] of tiles){const name=labels.get(cid)?.name||'';const visible=!query||name.toLocaleLowerCase().includes(query)||cid.includes(query);t.tile.hidden=!visible;if(visible)count++;else{selected.delete(cid);t.pick.checked=false}}
+ $('searchInfo').textContent=count+' of '+ids.length+' loaded'+(cursor?' · more available':'');
+ $('searchAll').hidden=!cursor;
+}
+$('search').oninput=filterCollections;
+$('search').addEventListener('keydown',e=>{if(e.key==='Enter'&&cursor){e.preventDefault();$('searchAll').click()}});
+$('searchAll').onclick=()=>task(async g=>{while(cursor){status('Searching collection names…');await nextPage(g)}status('All collection names loaded.');});
+async function refresh(g){sessions.clear();labels.clear();tiles.clear();revoke();selected.clear();ids=[];$('gallery').replaceChildren();cursor=null;await nextPage(g)}
+async function nextPage(g){
+ const page=await list(ROOT+'index/',cursor,g);guard(g);const pending=[];
+ for(const f of page.files){const id=f.name.split('/')[2];if(!ids.includes(id)){ids.push(id);renderTile(id);pending.push(id)}}cursor=page.cursor;$('more').hidden=!cursor;if(!ids.length)$('gallery').append(node('p','No encrypted collections yet.','muted'));
+ // Read a small number of encrypted manifests concurrently; leave the ID fallback if a name cannot be read.
+ for(let i=0;i<pending.length;i+=5){
+  await Promise.all(pending.slice(i,i+5).map(async cid=>{try{const key=catalogKey,raw=await get(index(cid),g),meta=await directoryRead(key,index(cid),raw);guard(g);if(meta)setLabel(cid,meta,false)}catch(e){guard(g)}}));guard(g);
+ }
+ filterCollections();
+}
+$('more').onclick=()=>task(nextPage);$('refresh').onclick=()=>task(async g=>{await refresh(g);status('Gallery refreshed. Collection names visible; images locked.')});
 $('usage').onclick=()=>task(async g=>{let total=0,count=0;for await(const f of all(ROOT,g)){total+=f.size;count++} $('storage').textContent=size(total)+' current encrypted data · '+count+' objects. Older versions and other bucket data are not included.'});
 function fields(){const files=[...$('files').files],group=$('mode').value==='group',w=$('keys');w.replaceChildren();if(!files.length)return;for(const f of group?[null]:files){const wrap=node('div',undefined,'file-field'),name=input('text',group?'Group name':'Image name'),pass=input('password','At least 20 characters');name.className='name';pass.className='pass';name.value=group?'':f.name;wrap.append(node('label',group?'Group name':'Image name'),name,node('label','Encryption key'),pass);w.append(wrap)}}
 $('files').onchange=$('mode').onchange=fields;
@@ -68,7 +96,7 @@ async function createCollection(files,name,pass,kind,g,done){
  const cid=uuid(),p=index(cid),m=await makeManifest(p,pass,kind,name);
  guard(g);let n=0;for(const f of files){await uploadImage(cid,m.key,f.file,f.name,g,x=>done(n+x));n+=f.file.size}
  // Publish only after all item metadata and chunks have been uploaded.
- await put(p,m.raw,g);return cid;
+ const raw=await directoryWrite(catalogKey,p,m.raw,{kind,name});await put(p,raw,g);return cid;
 }
 $('save').onclick=()=>task(async g=>{
  if(!token)throw Error('Connect storage first.');
@@ -81,16 +109,35 @@ $('save').onclick=()=>task(async g=>{
  else for(let i=0;i<files.length;i++){status('Uploading '+(i+1)+' / '+files.length+'…');const f=files[i];await createCollection([{file:f,name:names[i]}],names[i],passes[i],'single',g,x=>progress((n+x)/total));n+=f.size}
  guard(g);$('files').value='';fields();await refresh(g);status('Encrypted upload saved to Backblaze.');
 });
-function renderTile(cid){const tile=node('article',undefined,'tile'),pick=input('checkbox'),title=node('h3','Locked collection '+cid.slice(0,8)),pass=input('password','Encryption key'),out=node('div');pick.className='entry-select';pick.setAttribute('aria-label','Select collection '+cid.slice(0,8));pick.onchange=()=>pick.checked?selected.add(cid):selected.delete(cid);
- const unlock=button('Unlock',()=>task(async g=>{const p=pass.value;pass.value='';const s=await readManifest(index(cid),p,await get(index(cid),g));guard(g);sessions.set(cid,s);title.textContent=s.meta.name;await renderItems(cid,tile,out,title,s,g);status('Collection unlocked.')}));
- const relock=button('Lock',()=>{if(busy)return status('Wait or lock all to cancel.');sessions.delete(cid);for(const img of out.querySelectorAll('img')){URL.revokeObjectURL(img.src);urls.delete(img.src)}out.replaceChildren();title.textContent='Locked collection '+cid.slice(0,8);pass.value=''});
- tile.append(pick,title,pass,unlock,relock,button('Delete',()=>task(g=>deleteCollections([cid],g)),'danger'),out);$('gallery').append(tile);
+function renderTile(cid){
+ const tile=node('article',undefined,'tile'),pick=input('checkbox'),title=node('h3'),state=node('p',undefined,'muted'),pass=input('password','Encryption key'),out=node('div');
+ pick.className='entry-select';pick.onchange=()=>pick.checked?selected.add(cid):selected.delete(cid);
+ const unlock=button('Unlock',()=>task(async g=>{
+  const p=pass.value;pass.value='';const path=index(cid),raw=await get(path,g),s=await readManifest(path,p,raw);guard(g);
+  sessions.set(cid,s);setLabel(cid,s.meta);let notice='';
+  // Legacy or password-rotated directory entries are registered only after proving the image/group key.
+  const current=await directoryRead(catalogKey,path,raw);guard(g);
+  if(!current||current.name!==s.meta.name||current.kind!==s.meta.kind){
+   try{const updated=await directoryWrite(catalogKey,path,raw,s.meta);await put(path,updated,g);notice=' Name registered securely.'}
+   catch(e){guard(g);notice=' Name could not be saved. Lock this collection and unlock it again to retry.'}
+  }
+  await renderItems(cid,tile,out,title,s,g);status('Collection unlocked.'+notice);
+ }));
+ const relock=button('Lock',()=>{if(busy)return status('Wait or lock all to cancel.');sessions.delete(cid);for(const img of out.querySelectorAll('img')){URL.revokeObjectURL(img.src);urls.delete(img.src)}out.replaceChildren();updateTile(cid);pass.value=''});
+ pass.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();unlock.click()}});
+ tile.append(pick,title,state,pass,unlock,relock,button('Delete',()=>task(g=>deleteCollections([cid],g)),'danger'),out);$('gallery').append(tile);
+ tiles.set(cid,{tile,pick,title,state,pass,unlock,relock});updateTile(cid);
+}
+async function renameCollection(cid,s,name,g){
+ const path=index(cid),raw=await renameManifest(path,s,name);
+ await put(path,await directoryWrite(catalogKey,path,raw,{...s.meta,name}),g);guard(g);
+ s.meta.name=name;setLabel(cid,s.meta);
 }
 async function readItem(cid,iid,key,g){const p=item(cid,iid),m=decodeJSON(await open(key,p,await get(p,g)));if(!TYPES.has(m.type)||typeof m.name!=='string'||!Number.isSafeInteger(m.size)||m.size<=0||m.count!==Math.ceil(m.size/CHUNK))throw Error('Invalid image metadata.');return m}
 async function renderItems(cid,tile,out,title,s,g){
  for(const img of out.querySelectorAll('img')){URL.revokeObjectURL(img.src);urls.delete(img.src)}out.replaceChildren();const items=node('div');out.append(node('small',s.meta.kind==='group'?'Group':'Individual image'));
  if(s.meta.kind==='group'){
-  out.append(button('Rename group',()=>task(async g=>{const name=prompt('New group name',s.meta.name)?.trim();if(!name)return;await put(index(cid),await renameManifest(index(cid),s,name),g);s.meta.name=name;title.textContent=name;status('Group renamed.')})));
+  out.append(button('Rename group',()=>task(async g=>{const name=prompt('New group name',s.meta.name)?.trim();if(!name)return;await renameCollection(cid,s,name,g);status('Group renamed.')})));
   const add=input('file');add.multiple=true;add.accept=[...TYPES].join(',');out.append(node('p','Add images to this group'),add,button('Add images',()=>task(async g=>{const files=[...add.files];if(!files.length)throw Error('Choose images.');const total=files.reduce((a,f)=>a+f.size,0);let n=0;for(const f of files){await uploadImage(cid,s.key,f,f.name,g,x=>progress((n+x)/total));n+=f.size}await renderItems(cid,tile,out,title,s,g);status('Images added.')})));
  }
  out.append(items);
@@ -106,7 +153,7 @@ function renderImage(cid,iid,s,m,row,title,g){
   const blob=new Blob(chunks,{type:m.type}),u=URL.createObjectURL(blob);urls.add(u);const img=node('img');img.src=u;img.alt=m.name;const a=node('a','Download '+m.name);a.href=u;a.download=m.name;preview.replaceChildren(img,a);status('Image decrypted locally.');
  })),button('Rename image',()=>task(async gen=>{
   const name=prompt('New image name',m.name)?.trim();if(!name)return;const p=item(cid,iid);await put(p,await seal(s.key,p,encodeJSON({...m,name})),gen);m.name=name;label.textContent=name;
-  if(s.meta.kind==='single'){await put(index(cid),await renameManifest(index(cid),s,name),gen);s.meta.name=name;title.textContent=name}const a=preview.querySelector('a');if(a){a.textContent='Download '+name;a.download=name}status('Image renamed.');
+  if(s.meta.kind==='single'){await renameCollection(cid,s,name,gen)}const a=preview.querySelector('a');if(a){a.textContent='Download '+name;a.download=name}status('Image renamed.');
  })),button('Delete image',()=>task(async gen=>{
   if(s.meta.kind==='single')return deleteCollections([cid],gen);
   if(!confirm('Delete this image from the group? Older B2 versions may remain.'))return;
@@ -119,7 +166,7 @@ async function deleteCollections(target,g){
  for(const id of target){await hide(index(id),g);for await(const f of all(base(id),g))await hide(f.name,g)}
  await refresh(g);status('Selected collections deleted.');
 }
-$('selectAll').onclick=()=>{selected=new Set(ids);document.querySelectorAll('.entry-select').forEach(x=>x.checked=true)};
+$('selectAll').onclick=()=>{selected.clear();for(const [cid,t] of tiles){t.pick.checked=!t.tile.hidden;if(t.pick.checked)selected.add(cid)}};
 $('clearSelection').onclick=()=>{selected.clear();document.querySelectorAll('.entry-select').forEach(x=>x.checked=false)};
 $('deleteSelected').onclick=()=>task(g=>deleteCollections([...selected],g));
 $('legacy').onchange=()=>task(async g=>{
